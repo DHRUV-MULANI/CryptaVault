@@ -300,7 +300,7 @@ Compression is automatic for text-like files. Containers use gzip when compressi
 ```bash
 cryptavault remote shares list
 cryptavault remote shares revoke TOKEN
-cryptavault remote shares decrypt 'http://localhost:3000/#/s/TOKEN?m=...&k=...' \
+cryptavault remote shares decrypt 'https://cryptavault.dhruvmulani.com/#/s/TOKEN?k=...&n=...&t=...&s=...&h=...' \
   [--password SHARE_SECRET] [--output PATH]
 ```
 
@@ -334,7 +334,7 @@ cryptavault storage list local://./vault-data
 cryptavault storage download local://./vault-data/document.vault ./restored.vault
 ```
 
-Supported URI families include local, Supabase, R2/S3-compatible, SFTP, FTPS, and cloud adapters. Each connector needs its own environment variables or credentials. Never put secrets in shell history or committed files.
+Supported URI families include local, R2/S3-compatible, SFTP, FTPS, cloud adapters, and legacy Supabase connectors. The current dynamic API uses its configured `local` and `s3` targets; other connectors are config-ready. Each needs its own environment variables or credentials. Never put secrets in shell history or committed files.
 
 ## Education and advisory
 

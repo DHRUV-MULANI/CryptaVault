@@ -1,209 +1,166 @@
 # API Reference
 
-The FastAPI backend coordinates authentication, encrypted manifests, encrypted storage, shares, audit records, admin governance, metrics, and AI advisory. It never receives plaintext or user keys.
+The FastAPI backend coordinates local accounts, workspaces, encrypted file versions, capability shares, storage targets, dashboards, and governance. It never receives plaintext, passphrases, master keys, raw file keys, or decrypted share keys.
 
-Base URL in development: `http://127.0.0.1:8000`
-
-Interactive schema: `/docs`, `/redoc`, and `/openapi.json`.
+- Same-origin base in web builds: `/api`
+- Direct development base: `http://127.0.0.1:8000`
+- Interactive schema: `/docs`, `/redoc`, `/openapi.json`
 
 ## Run
 
 ```bash
 uv pip install --python .venv/bin/python -e packages/core -e packages/api
-.venv/bin/uvicorn cryptavault_api.main:app --host 127.0.0.1 --port 8000 --reload
+PYTHONPATH=packages/api:packages/core \
+  .venv/bin/uvicorn cryptavault_api.main:app --host 127.0.0.1 --port 8000
 ```
 
-The static portal does not require this service. Start it only when you need server-coordinated features.
+The API loads the repository-root `.env` explicitly. See [install.md](install.md) and [deployment.md](deployment.md).
 
-## Authentication
-
-Protected routes expect a Supabase JWT:
-
-```http
-Authorization: Bearer <access_token>
-```
-
-For local tests, the dependency accepts a mock token of the form `mock-user-token-<id>`. An ID containing `admin` receives the admin role. Never enable mock tokens in a real deployment.
+## Configuration
 
 | Environment variable | Purpose |
 |---|---|
-| `SUPABASE_URL` | Supabase project URL |
-| `SUPABASE_KEY` or `SUPABASE_ANON_KEY` | Client key |
-| `SUPABASE_SERVICE_ROLE_KEY` | Server-side key for privileged operations |
-| `PUBLIC_SHARE_DOMAIN` / `CUSTOM_SHARE_DOMAIN` | Base URL used in share links |
+| `DATABASE_URL` | Postgres/Neon URL; empty uses local SQLite fallback |
+| `JWT_SECRET` | Access-token signing secret |
+| `STORAGE_SECRET` | Storage-token signing secret; defaults to `JWT_SECRET` |
+| `PUBLIC_SHARE_DOMAIN` / legacy `CUSTOM_SHARE_DOMAIN` | Origin used in share links and QR codes |
 | `CRYPTAVAULT_CORS_ORIGINS` | Comma-separated extra allowed origins |
-| `REDIS_URL` | Optional rate-limit backend |
+| `CRYPTAVAULT_STORAGE_DEFAULT` | `s3` (default) or `local` |
+| `CRYPTAVAULT_LOCAL_STORAGE` | Local ciphertext directory |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_FORCE_PATH_STYLE` | S3-compatible storage target |
+| `CRYPTAVAULT_SEED_DEMO` | Seed demo users when the database is empty |
+| `CRYPTAVAULT_TOKEN_MINUTES` | Access-token lifetime in minutes |
+| `CRYPTAVAULT_RATE_LIMIT_RPM`, `CRYPTAVAULT_RATE_LIMIT_AUTH_RPM` | Rate limits |
+| `REDIS_URL` | Optional shared rate-limit backend |
+| `SUPABASE_*` | Legacy integration placeholders; not used by the current dynamic app |
 
-Default CORS origins include localhost ports 3000/3001 and `https://dhruv-mulani.github.io`. Add a custom portal origin with `CRYPTAVAULT_CORS_ORIGINS`.
+Default CORS origins include localhost ports 3000/3001/5173 and `https://dhruv-mulani.github.io`. Same-origin proxying needs no extra entry.
+
+## Authentication
+
+The client derives an auth verifier and master key locally from the passphrase. The server stores a hash of the verifier plus salts/KDF parameters and the sealed vault check; it cannot derive the master key. Login returns a JWT used as:
+
+```http
+Authorization: Bearer <jwt>
+```
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| POST | `/api/auth/prelogin` | No | Return the account's `auth_salt_b64` and `kdf_iterations` without revealing account existence |
+| POST | `/api/auth/register` | No | Create account, personal workspace, and vault bootstrap |
+| POST | `/api/auth/login` | No | Exchange client-derived verifier for JWT and vault bootstrap |
+| GET | `/api/auth/me` | Bearer | Current user, vault bootstrap, workspaces |
+| PATCH | `/api/auth/me` | Bearer | Update display name/default profile |
+| POST | `/api/auth/logout` | No | Client-side logout symmetry endpoint |
 
 ## Health
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/health` | No | Liveness, version, zero-knowledge boundary marker |
-| GET | `/ready` | No | Readiness and Supabase configuration presence |
+| GET | `/ready` | No | Database and storage readiness |
 
 ```bash
-curl http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/ready
 ```
-
-## Auth
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| POST | `/api/auth/session` | No | Store a Supabase access token in an HTTP-only `cv_session` cookie |
-| GET | `/api/auth/me` | Bearer | Current user id, email, role, metadata |
-| POST | `/api/auth/logout` | No | Delete the session cookie |
-
-The portal does not use these routes in its static deployment.
 
 ## Users and encrypted manifests
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/api/users/me` | Bearer | Profile, quota, used bytes, default profile |
-| PATCH | `/api/users/me` | Bearer | Update display name and default profile |
-| GET | `/api/users/me/manifest` | Bearer | Retrieve the latest encrypted manifest |
-| PUT | `/api/users/me/manifest` | Bearer | Store an encrypted manifest |
+| PATCH | `/api/users/me` | Bearer | Safe profile fields only |
+| GET | `/api/users/me/manifest` | Bearer | Retrieve encrypted manifest envelope |
+| PUT | `/api/users/me/manifest` | Bearer | Store encrypted manifest envelope |
 
-Manifest upload body:
+Manifest bodies contain ciphertext, nonce, hash, and counts. The server cannot read names, folders, or keys.
 
-```json
-{
-  "manifest_version": 1,
-  "ciphertext_b64": "...",
-  "nonce_b64": "...",
-  "hash_blake3_hex": "...",
-  "file_count": 12
-}
-```
-
-The server stores the ciphertext envelope, nonce, hash, and count. It cannot read file names, directories, or keys. Manifests are isolated per user ID.
-
-## Crypto catalog and profiles
+## Workspaces
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| GET | `/api/crypto/catalog` | No | List algorithms; filters `family`, `status`, `implemented_only` |
-| GET | `/api/crypto/catalog/{algorithm_id}` | No | Resolve an ID or alias |
-| GET | `/api/crypto/profiles` | No | List six profiles and full configuration |
+| GET/POST | `/api/workspaces` | Bearer | List or create workspaces |
+| GET/PATCH/DELETE | `/api/workspaces/{workspace_id}` | Bearer | Inspect, rename, or delete a workspace |
+| GET/POST | `/api/workspaces/{workspace_id}/members` | Bearer | List or add members |
+| PATCH/DELETE | `/api/workspaces/{workspace_id}/members/{user_id}` | Bearer | Change role or remove member |
 
-```bash
-curl 'http://127.0.0.1:8000/api/crypto/catalog?family=signature&status=production'
-curl http://127.0.0.1:8000/api/crypto/catalog/ml-kem-768
-curl http://127.0.0.1:8000/api/crypto/profiles
-```
+Roles are `owner`, `admin`, `editor`, and `viewer`. Membership shares metadata and policy, not a common vault key.
 
-Invalid filters return `422`; unknown IDs return `404`. See [crypto_catalog.md](crypto_catalog.md).
+## Files and versions
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/api/workspaces/{workspace_id}/files` | Bearer | List active files |
+| GET | `/api/workspaces/{workspace_id}/trash` | Bearer | List trashed files |
+| POST | `/api/workspaces/{workspace_id}/files/upload` | Bearer | Upload encrypted `CVW1` container plus sealed metadata/wrapped key |
+| GET | `/api/files/{file_id}` | Bearer | File metadata |
+| GET | `/api/files/{file_id}/versions` | Bearer | Immutable version list |
+| GET | `/api/files/{file_id}/download` | Bearer | Download ciphertext |
+| PATCH | `/api/files/{file_id}` | Bearer | Rename by re-sealing metadata |
+| POST | `/api/files/{file_id}/restore/{version}` | Bearer | Promote a prior version |
+| POST | `/api/files/{file_id}/untrash` | Bearer | Restore a trashed file |
+| DELETE | `/api/files/{file_id}` | Bearer | Move to trash |
+| DELETE | `/api/files/{file_id}/permanent` | Bearer | Delete all versions and ciphertext |
 
 ## Shares
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/api/shares` | Bearer | Create a signed share token |
-| GET | `/api/shares` | Bearer | List the caller's shares |
-| GET | `/api/shares/{token_id}` | No | Public token metadata |
-| POST | `/api/shares/{token_id}/consume` | No | Consume one use |
-| DELETE | `/api/shares/{token_id}` | Bearer | Revoke the caller's share |
-| GET | `/api/shares/{token_id}/qr` | No | PNG QR code for the share URL |
+| POST | `/api/shares` | Bearer | Create a share with expiry/uses/password/PIN/recipient email |
+| GET | `/api/shares` | Bearer | Shares owned by caller |
+| GET | `/api/shares/received` | Bearer | Shares addressed to caller's email |
+| GET | `/api/shares/{token}` | No | Public share policy metadata |
+| POST | `/api/shares/{token}/download` | Policy | Download ciphertext after PIN/password/recipient checks |
+| PATCH | `/api/shares/{token}/pin` | Bearer | Change the 8-digit PIN |
+| POST | `/api/shares/{token}/regenerate` | Bearer | Rotate token/PIN and invalidate the old link |
+| DELETE | `/api/shares/{token}` | Bearer | Revoke the share |
+| GET | `/api/shares/{token}/qr` | No | PNG QR for the basic public share URL (legacy; clients generate full-link QRs locally) |
 
-Create body:
+The server stores a hash of the share PIN/password policy. The raw share key and original filename/MIME/size/hash are placed in the URL fragment by the client and never sent to the API:
 
-```json
-{
-  "file_id": "file-123",
-  "filename": "report.pdf",
-  "ciphertext_ref": "supabase://vaults/report.pdf.vault",
-  "expires_at_iso": "2026-11-08T12:00:00Z",
-  "max_uses": 1,
-  "password_protected": false,
-  "share_package_json": null,
-  "custom_domain": "https://vault.example.com"
-}
+```text
+https://cryptavault.dhruvmulani.com/#/s/<token>?k=<key>&n=<name>&t=<mime>&s=<size>&h=<sha256>
 ```
 
-The current implementation keeps share records in process memory. Production use requires a database-backed store. The API can enforce expiry and use counts; the static portal cannot.
+A logged-in user whose email matches `recipient_email` bypasses PIN entry. Other users must supply PIN and password when configured. Revoked/expired shares return `410`; consumed one-time shares are rejected.
 
-## Encrypted storage
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| POST | `/api/storage/upload` | Bearer | Upload an encrypted file |
-| GET | `/api/storage/files` | Bearer | List the caller's encrypted files |
-| GET | `/api/storage/download/{file_id}` | Bearer | Download encrypted bytes and metadata |
-
-Uploads are multipart. The service stores ciphertext and opaque metadata only. Connector credentials belong in environment variables or the deployment secret store.
-
-## Audit
+## Storage and dashboard
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/api/audit` | Bearer | Append an audit entry |
-| GET | `/api/audit` | Bearer | List the caller's audit entries |
-| POST | `/api/audit/verify` | Bearer | Verify the caller's audit chain |
-| GET | `/api/audit/admin/all` | Admin | List all audit entries |
+| GET | `/api/storage/targets` | Bearer | List enabled targets |
+| POST/PATCH/DELETE | `/api/storage/targets...` | Admin/Bearer | Manage targets |
+| POST | `/api/storage/targets/{name}/test` | Bearer | Health test |
+| GET | `/api/storage/health` | Bearer | Target health summary |
+| GET | `/api/dashboard` | Bearer | Live user dashboard data |
+| GET | `/api/dashboard/admin` | Admin | Aggregate governance data |
 
-Audit entries are hash-chained. The chain detects modification, but it does not make a malicious server honest; use an external anchor or export for stronger guarantees.
-
-## Admin
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/api/admin/users` | Admin | List users |
-| PATCH | `/api/admin/users/{user_id}` | Admin | Update account status |
-| POST | `/api/admin/impersonate/{user_id}` | Admin | Issue an impersonation audit event and scoped token |
-| GET | `/api/admin/flags` | Admin | Read runtime feature flags |
-| PUT | `/api/admin/flags/{flag_name}` | Admin | Set a feature flag |
-| GET | `/api/admin/health` | Admin | Admin health summary |
-
-Admin routes require the `admin` role from Supabase metadata or a mock admin token. Impersonation must be audited and must never expose user plaintext or keys.
-
-## Metrics
+## Crypto catalog, metrics, AI, and admin
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| GET | `/api/metrics/benchmark` | No | Latest benchmark records |
-| GET | `/api/metrics/security-badge?profile=BALANCED` | No | Profile security label and parameters |
-| GET | `/api/metrics/stream` | No | Server-Sent Events telemetry stream |
+| GET | `/api/crypto/catalog`, `/api/crypto/catalog/{id}`, `/api/crypto/profiles` | No | Catalog and profile metadata |
+| GET | `/api/metrics/benchmark`, `/api/metrics/security-badge`, `/api/metrics/stream` | No | Benchmarks, profile badge, telemetry stream |
+| POST | `/api/ai/recommend`, `/api/ai/chat`; GET `/api/ai/concepts` | No | Offline rule-based advisory |
+| GET/PATCH | `/api/admin/users...` | Admin | User governance |
+| POST | `/api/admin/impersonate/{user_id}` | Admin | Audited scoped administration |
+| GET/PUT | `/api/admin/flags...` | Admin | Feature flags |
+| GET | `/api/admin/health` | Admin | Health summary |
 
-The security badge recognizes all six profiles, including `PQ_STRONG`. Unknown profile names return a safe default or validation error according to the route implementation.
+The advisory layer is offline and rule-based. Never send file contents, plaintext, keys, or secrets to advisory endpoints.
 
-## AI advisory
+## Middleware and errors
 
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| POST | `/api/ai/recommend` | No | Rule-based recommendation from file metadata |
-| POST | `/api/ai/chat` | No | Offline assistant response |
-| GET | `/api/ai/concepts` | No | List knowledge-base concepts |
-
-The advisory layer is rule-based and offline. It is not an external LLM call. Do not send file contents, plaintext, keys, or secrets to any advisory endpoint.
-
-## Rate limits and middleware
-
-- 120 requests per minute per client by default.
-- 30 authentication requests per minute.
-- CORS allows configured origins with credentials.
-- The limiter is in-memory unless Redis is configured.
-
-## Error behavior
-
-| Status | Meaning |
-|---|---|
-| 400 | Invalid request or operation |
-| 401 | Missing, malformed, or expired bearer token |
-| 403 | Authenticated but not authorized |
-| 404 | Resource or algorithm not found |
-| 422 | Request validation failed |
-| 500 | Configuration or server failure |
-
-Cryptographic verification failures are surfaced as client-visible errors and must not be retried as if they were transient.
+- Default limits: 240 requests/minute and 60 auth requests/minute.
+- CORS allows configured origins with credentials; rate limiting is in-memory unless `REDIS_URL` is set.
+- `400` invalid request, `401` missing/expired token, `403` forbidden, `404` not found, `410` revoked/expired share, `422` validation failure, `500` configuration/server failure.
+- Cryptographic verification failures are client-visible and must not be retried as transient errors.
 
 ## Zero-knowledge checklist for API changes
 
-Any new endpoint must answer:
-
-1. Does it receive plaintext, a passphrase, a master key, or a raw file key? If yes, reject the design.
-2. Does it log request bodies that could contain ciphertext-adjacent secrets? If yes, redact.
-3. Does it cross-user isolate by authenticated subject rather than client-supplied IDs?
-4. Does it preserve the exact ciphertext byte-for-byte?
-5. Does it fail closed on malformed envelopes, hashes, or signatures?
+1. Does the endpoint receive plaintext, a passphrase, a master key, or a raw file key? Reject the design.
+2. Does it log request bodies that could contain secrets? Redact them.
+3. Is authorization based on the authenticated subject rather than a client-supplied ID?
+4. Is ciphertext preserved byte-for-byte?
+5. Does it fail closed on malformed envelopes, hashes, signatures, expiry, and use limits?

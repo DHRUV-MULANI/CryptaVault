@@ -5,7 +5,9 @@ This guide documents the procedure for backing up and restoring master encryptio
 ---
 
 ## 1. Zero-Knowledge Recovery Philosophy
-In CryptaVault, the backend API and Supabase database **NEVER** hold your master password, recovery phrases, or unencrypted keys. If a user loses their master password and has not exported a recovery bundle, their data is mathematically unrecoverable.
+In CryptaVault, the backend API and database **NEVER** hold your master password, recovery phrases, or unencrypted keys. If a user loses their master password and has not exported a recovery bundle, their data is mathematically unrecoverable.
+
+This guide documents the core CLI recovery mechanism. Dynamic web/Flutter accounts do not yet expose passphrase rotation or recovery-bundle restore in their UIs.
 
 The Recovery Bundle solves this by generating an offline cryptographic wrap of the user's master key:
 - A 256-bit high-entropy seed is converted into a **24-word English mnemonic phrase**.

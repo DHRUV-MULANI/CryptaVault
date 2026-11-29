@@ -8,4 +8,4 @@ Current behavior: `build.sh` builds a pure-Python wheel of `packages/core` into 
 ./packages/wasm/build.sh
 ```
 
-Do not describe this package as a completed WASM cryptography runtime until a Pyodide bundle and JavaScript bridge are implemented and tested.
+The deployed web client uses `packages/web` instead; see [docs/install.md](../../docs/install.md). Do not describe this package as a completed WASM cryptography runtime until a Pyodide bundle and JavaScript bridge are implemented and tested.

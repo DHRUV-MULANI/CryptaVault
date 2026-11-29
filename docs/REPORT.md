@@ -328,7 +328,7 @@ cryptavault remote files upload report.pdf --profile BALANCED
 cryptavault remote files download FILE_ID --output restored.pdf
 cryptavault remote files versions FILE_ID
 cryptavault remote files share FILE_ID --ttl 24 --max-uses 5
-cryptavault remote shares decrypt 'http://localhost:3000/#/s/...'
+cryptavault remote shares decrypt 'https://cryptavault.dhruvmulani.com/#/s/...'
 ```
 
 It stores only the JWT and vault bootstrap in a session file, prompts for the passphrase per command, derives the master key locally, and implements the same `CVW1` encryption, key wrapping, metadata sealing, share manifest, and integrity verification as the browser.

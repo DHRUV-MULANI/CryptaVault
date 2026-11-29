@@ -18,4 +18,4 @@ pnpm --filter @cryptavault/admin typecheck
 pnpm --filter @cryptavault/admin build
 ```
 
-See [docs/portal.md](../../docs/portal.md) and [docs/api.md](../../docs/api.md).
+Installation is covered in [docs/install.md](../../docs/install.md). See [docs/portal.md](../../docs/portal.md) and [docs/api.md](../../docs/api.md).

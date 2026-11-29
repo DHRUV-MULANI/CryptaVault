@@ -2,14 +2,15 @@
 
 The web portal is a React + Vite client for the dynamic CryptaVault stack. It performs all file cryptography in the browser with Web Crypto, authenticates against the FastAPI API, and talks to Neon Postgres and S3-compatible storage only through the API.
 
-The current deployment target is local:
+The current deployment serves web and API from one origin:
 
-- Web: `http://localhost:3000`
-- API: `http://localhost:8000`
-- Metadata: Neon Postgres
-- Ciphertext: SeaweedFS S3 on `http://127.0.0.1:9000`
+- Public: `https://cryptavault.dhruvmulani.com`
+- Local: `http://127.0.0.1:3000`
+- API proxy: same-origin `/api`, backed by FastAPI on `127.0.0.1:8000`
+- Metadata: Neon Postgres (local SQLite fallback only for development)
+- Ciphertext: S3-compatible target with a local fallback
 
-The GitHub Pages workflow can publish the SPA assets, but the dynamic portal needs a reachable API. GitHub Pages does not host FastAPI, Neon, or S3. See [demo.md](demo.md) for the full local runbook.
+The GitHub Pages workflow can publish SPA assets, but the dynamic portal needs a reachable API. GitHub Pages does not host FastAPI, Neon, or S3. See [install.md](install.md) for installation and [demo.md](demo.md) for the local runbook.
 
 ## Routes
 
@@ -109,8 +110,10 @@ The server enforces:
 - maximum download count
 - revocation
 - optional share passphrase
+- an 8-digit PIN (auto-assigned or owner-selected) and recipient email policy
 - workspace role permission to create/revoke
 
+The owner can change the PIN, regenerate the token (invalidating the old link), revoke the share, copy the full link, generate a client-side QR code, or use the native share sheet on mobile. A logged-in user whose email matches `recipient_email` bypasses PIN entry.
 The browser creates a manifest:
 
 ```json
@@ -140,13 +143,13 @@ The generated link has this form:
 https://cryptavault.dhruvmulani.com/#/s/<token>?k=<base64url-share-key>&n=<name>&t=<mime>&s=<size>&h=<sha256>
 ```
 
-The server never receives `k`, `n`, `t`, `s`, or `h`: they live after `#` and are not sent in HTTP requests. The creating browser saves links under `cryptavault.share.link.{token}`. Another browser can still use a copied link; it just cannot reconstruct it from the server share list.
+The server never receives `k`, `n`, `t`, `s`, or `h`: they live after `#` and are not sent in HTTP requests. The creating browser saves capabilities under `cryptavault_share_links_v1`; mobile uses `cv_share_links_v1`. Another browser can still use a copied link, but it cannot reconstruct a capability from the server share list.
 
 ### Public viewer
 
 The viewer parses the token, capability key, and optional original filename/MIME/size/hash from the URL fragment, fetches share policy from `/api/shares/<token>`, prompts for a password or 8-digit PIN when required, downloads ciphertext from `/api/shares/<token>/download`, decrypts, verifies the SHA-256 from `h` when present, and saves the file under its original name from `n`.
 
-Legacy static links using `#/share?d=` remain supported: they carry a self-contained container manifest, and the viewer decrypts them entirely in the browser.
+Older static-only `#/share?d=` links are not server-share capabilities. Use the complete generated URL; password-protected shares omit `k` and prompt for the share password instead.
 
 QR codes are generated client-side from the complete share link, including the key and metadata fragment. The key is never sent to `/api/shares/<token>/qr`.
 
@@ -209,7 +212,7 @@ The status page shows:
 | `cryptavault.session.token` | JWT access token |
 | `cryptavault.current.workspace` | Active workspace ID |
 | `cryptavault.settings.<userId>` | Per-user UI preferences |
-| `cryptavault.share.link.<token>` | Locally saved generated share link |
+| `cryptavault_share_links_v1` | Locally saved share capabilities with keys and exact filenames |
 
 Clearing site data removes the JWT, workspace selection, settings, and saved links. Server metadata and ciphertext remain until deleted through the API.
 
@@ -217,14 +220,15 @@ Clearing site data removes the JWT, workspace selection, settings, and saved lin
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VITE_API_URL` | `http://localhost:8000` | API base URL |
+| `VITE_API_URL` | empty | Optional explicit API base; normally unset so calls use same-origin `/api` |
+| `VITE_PROXY_API_URL` | `http://127.0.0.1:8000` | Vite dev proxy target |
 | `VITE_BASE` | `/` | Vite base path for static hosting |
 
 ## Limitations
 
 - Dynamic accounts do not support passphrase rotation yet.
 - Workspace members do not share a common vault key.
-- Legacy static `#/share?d=` links cannot be opened by the dynamic viewer.
+- An incomplete copied share URL cannot be reconstructed from server data because its key never reaches the server.
 - Feature flags are enforced for sharing, versions, cloud connectors, and maintenance-mode writes. Maintenance mode still permits reads and administrator bypass.
 - Cloud connectors are configuration-ready only.
 - The server stores a plaintext SHA-256 content tag for integrity comparison; it is not a key or plaintext.

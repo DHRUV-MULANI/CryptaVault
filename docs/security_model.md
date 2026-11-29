@@ -1,6 +1,6 @@
 # Security Model
 
-This document states what CryptaVault protects, what it does not protect, and where the static deployment trades server enforcement for client-only operation.
+This document states what CryptaVault protects, what it does not protect, and which controls are enforced by clients versus the dynamic API.
 
 ## Zero-knowledge boundary
 
@@ -8,6 +8,7 @@ The boundary is the client process:
 
 - The Python CLI runs on the operator's machine.
 - The browser portal runs in the user's tab.
+- The Flutter app runs on the user's device.
 - The FastAPI backend and every storage backend are outside the boundary.
 
 Inside the boundary:
@@ -25,7 +26,7 @@ Outside the boundary, only the following may be stored or transmitted:
 - Wrapped keys.
 - Non-identifying operational metadata such as timestamps, sizes, and opaque IDs required for coordination.
 
-The browser portal does not call the API at all in the GitHub Pages deployment. The core CLI only sends ciphertext through storage connectors.
+The dynamic browser and Flutter clients call the API for account/session coordination, encrypted uploads/downloads, workspace policy, and shares. Those calls contain ciphertext, wrapped keys, sealed manifests, and policy material only. Static-only preview builds can operate locally without the API but lack server-enforced sharing and accounts.
 
 ## Assets
 
@@ -76,7 +77,8 @@ An attacker with a copy of IndexedDB or an exported backup has ciphertext and wr
 
 ### Browser portal
 
-- PBKDF2-SHA256, 16-byte random salt, 210,000 iterations, AES-256-GCM derived key.
+- PBKDF2-SHA256, 16-byte random auth/vault salts, 210,000 iterations, AES-256-GCM derived key.
+- The client sends a base64 auth verifier derived from the passphrase; the server stores a hash of it plus salts/KDF parameters and a sealed vault check.
 - Random 256-bit per-file key.
 - AES-256-GCM per chunk with a 12-byte random IV and AAD binding file ID, index, and final marker.
 - Optional gzip before encryption.
@@ -97,29 +99,30 @@ When the API is enabled, the server may see:
 - Admin actions and feature flags.
 - Request timing and rate-limit behavior.
 
-The server must never see plaintext, passphrases, master keys, raw file keys, or decrypted share keys. Any change that violates this boundary is a security defect, not a feature trade-off.
+The server may also see share PIN/password hashes and recipient email policy, but must never see plaintext, passphrases, master keys, raw file keys, or decrypted share keys. Any change that violates this boundary is a security defect, not a feature trade-off.
 
 ## Sharing model
 
-A share is a capability. The key is in the URL fragment or the bundle, so:
+A share is a capability. The raw share key and exact file metadata are in the URL fragment, which browsers never send to the API; the server stores only access-control policy such as expiry, use count, recipient email, and hash of the PIN/password:
 
-- Possession of the complete link or bundle is authorization.
-- A passphrase adds a second factor for the share key.
-- Revoking a local record does not revoke a copied link.
-- Expiry is advisory in the static deployment and enforceable only with server coordination.
-- One-time consumption is enforceable only with server state.
+- Possession of the complete link is the cryptographic capability.
+- An 8-digit PIN, optional password, and recipient email are server-enforced gates. A logged-in user matching `recipient_email` bypasses PIN entry.
+- Revoking a share stops future downloads; deleting only a locally saved link does not revoke the server share.
+- Expiry, maximum uses, and revocation are enforced by the dynamic API. Static-only links have no such server enforcement.
+- Regeneration rotates token and PIN and invalidates the old token.
+- Recipients who already decrypted a file keep that plaintext; revocation is not retroactive.
 
 Recipients should treat share links like passwords.
 
 ## Local persistence
 
-The portal stores encrypted records in IndexedDB. Practical consequences:
+The web client stores session/workspace/settings state and generated share capabilities in local storage, and legacy/local features use IndexedDB. The Flutter app stores tokens in `flutter_secure_storage` and share capabilities in app preferences. Practical consequences:
 
-- Clearing site data destroys the local vault.
-- Private browsing may disable or discard storage.
-- A different browser or device has no access without an exported backup.
-- An exported `.cvbackup.json` is still ciphertext; the passphrase is required.
-- The display name and some policy fields are local configuration, not secrets.
+- Clearing site/app data removes saved share capabilities and the session; server-stored ciphertext remains until deleted through the API.
+- Private browsing may discard local state.
+- A share capability saved on one device is not automatically present on another; the full URL or QR code transfers it.
+- Server-stored manifests and ciphertext are useless without the passphrase-derived master key.
+- Export backups remain ciphertext; the passphrase is still required.
 
 ## Static hosting
 

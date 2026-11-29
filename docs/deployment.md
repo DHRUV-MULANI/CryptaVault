@@ -1,170 +1,129 @@
 # Deployment Guide
 
-## Static web portal
+## Current deployment topology
 
-The portal is built by Vite and deployed to GitHub Pages by `.github/workflows/pages.yml`.
-
-### Automatic deployment
-
-Every push to `main`:
-
-1. Checks out the repository.
-2. Installs pnpm 9.15.0 and Node 20.
-3. Runs `pnpm install --no-frozen-lockfile`.
-4. Builds `@cryptavault/web` with `VITE_BASE=/<repository-name>/`.
-5. Uploads `packages/web/dist` as a Pages artifact.
-6. Deploys through the official Pages actions.
-
-Manual runs are available through `workflow_dispatch`.
-
-### Enable Pages once
-
-If the repository has never had Pages enabled:
-
-```bash
-gh api -X POST repos/<owner>/<repo>/pages -f build_type=workflow
-```
-
-Check the configuration:
-
-```bash
-gh api repos/<owner>/<repo>/pages
-```
-
-Expected URL for this repository:
+The dynamic deployment uses one public origin:
 
 ```text
-https://dhruv-mulani.github.io/CryptaVault/
+Browser / Flutter app
+        │  https://cryptavault.dhruvmulani.com
+        ▼
+Cloudflare tunnel ──► Vite web server on 127.0.0.1:3000
+                         │  same-origin /api, /health, /ready proxy
+                         ▼
+                   FastAPI on 127.0.0.1:8000
+                         │
+                         ├── Neon Postgres: users, workspaces, manifests, shares, policy
+                         └── S3-compatible storage: ciphertext objects
 ```
 
-### Build locally
+Local and LAN access use the same Vite server directly:
 
-```bash
-pnpm install
-VITE_BASE=/CryptaVault/ pnpm --filter @cryptavault/web build
-```
+- Local: `http://127.0.0.1:3000`
+- LAN: `http://<host-ip>:3000`
 
-Output: `packages/web/dist`
+Only one hostname is required because the web client does not call a separate API origin. See [install.md](install.md) for the complete service-unit templates and Flutter installation steps.
 
-For a root-domain deployment, omit `VITE_BASE` or set `VITE_BASE=/`.
+---
 
-Preview the production build:
+## Public deployment steps
 
-```bash
-pnpm --filter @cryptavault/web preview
-```
+1. Clone the repository and install Python/Node dependencies as in [install.md](install.md).
+2. Copy `.env.example` to `.env`, set a durable `DATABASE_URL`, generate `JWT_SECRET` and `STORAGE_SECRET`, and set:
 
-The portal uses hash routing, so no server-side rewrite is required.
+   ```dotenv
+   CRYPTAVAULT_ENV=production
+   PUBLIC_SHARE_DOMAIN=https://cryptavault.dhruvmulani.com
+   CRYPTAVAULT_SEED_DEMO=false
+   CRYPTAVAULT_STORAGE_DEFAULT=s3
+   ```
 
-### Custom domain
+3. Start the API and web services; enable them at boot:
 
-1. Add the domain in repository **Settings → Pages → Custom domain**.
-2. Create the DNS records GitHub requires.
-3. Keep `VITE_BASE=/` for a root domain, or `/subpath/` for a project path.
-4. Update the API CORS configuration if the portal calls the API:
+   ```bash
+   sudo systemctl enable --now cryptavault-api cryptavault-web
+   ```
 
-```bash
-export CRYPTAVAULT_CORS_ORIGINS=https://vault.example.com
-```
+4. Configure a Cloudflare tunnel hostname `cryptavault.dhruvmulani.com` → `http://localhost:3000`, keep the token at `/etc/cloudflared/token` with root-only permissions, and enable `cloudflare-cryptavault`.
 
-5. Re-run the Pages workflow.
+5. Verify:
 
-### Pages troubleshooting
+   ```bash
+   systemctl status cryptavault-api cryptavault-web cloudflare-cryptavault --no-pager
+   curl -fsS https://cryptavault.dhruvmulani.com/health
+   curl -fsS https://cryptavault.dhruvmulani.com/
+   ```
 
-| Symptom | Cause | Fix |
-|---|---|---|
-| 404 on asset URLs | Wrong Vite base | Set `VITE_BASE` to the repository path with a trailing slash |
-| Blank page | JavaScript error or stale cache | Check the browser console and hard-refresh |
-| Deploy job fails at configure-pages | Pages not enabled or permissions missing | Enable Pages with `build_type=workflow`; keep `pages: write` and `id-token: write` |
-| Share link 404 | Hash route was converted to a path or base is wrong | Use the generated link unchanged |
-| `pnpm install` prompt about purging modules | Non-interactive CI with an existing `node_modules` | Use `CI=1` locally; CI is already non-interactive |
+`PUBLIC_SHARE_DOMAIN` must match the public origin. Otherwise share links and QR codes contain `localhost` and are unusable off the host.
 
-## Local Python environment
+---
 
-```bash
-uv venv .venv --python 3.11
-uv pip install --python .venv/bin/python \
-  -e packages/core -e packages/api -e packages/cli \
-  pytest hypothesis ruff black mypy httpx
-source .venv/bin/activate
-```
-
-Post-quantum support:
-
-```bash
-uv pip install --python .venv/bin/python -e 'packages/core[pq]'
-# Native liboqs must be installed and discoverable.
-```
-
-### Known workspace issue
-
-The repository root is a uv workspace without a packaged root project. `uv run` and `uv sync` can fail with setuptools auto-discovery errors. Use the virtualenv binaries directly:
-
-```bash
-.venv/bin/python -m pytest
-.venv/bin/cryptavault status
-.venv/bin/uvicorn cryptavault_api.main:app
-```
-
-Or install editable packages explicitly as shown above.
-
-## API deployment
-
-The API is a standard ASGI application.
-
-```bash
-uvicorn cryptavault_api.main:app --host 0.0.0.0 --port 8000
-```
-
-For production, run behind a TLS-terminating reverse proxy and set:
+## API environment variables
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `SUPABASE_URL` | For auth and storage | Supabase project URL |
-| `SUPABASE_KEY` / `SUPABASE_ANON_KEY` | For auth and storage | Client key |
-| `SUPABASE_SERVICE_ROLE_KEY` | For privileged operations | Server key; keep secret |
-| `PUBLIC_SHARE_DOMAIN` | Recommended | Base URL for share links |
-| `CRYPTAVAULT_CORS_ORIGINS` | If portal is on another origin | Comma-separated origins |
-| `REDIS_URL` | Optional | Shared rate-limit backend |
+| `DATABASE_URL` | Production | Postgres/Neon URL; empty selects local SQLite fallback |
+| `JWT_SECRET` | Production | Signs access tokens |
+| `STORAGE_SECRET` | Recommended | Separates storage-token signing from JWT signing; defaults to `JWT_SECRET` |
+| `PUBLIC_SHARE_DOMAIN` | Recommended | Origin placed into generated share links and QR codes |
+| `CRYPTAVAULT_CORS_ORIGINS` | If another origin calls the API | Comma-separated extra allowed origins |
+| `CRYPTAVAULT_STORAGE_DEFAULT` | No | `s3` (default) or `local` |
+| `CRYPTAVAULT_LOCAL_STORAGE` | No | Local ciphertext path, default `./data/vault` |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_FORCE_PATH_STYLE` | For S3 | S3-compatible target configuration |
+| `CRYPTAVAULT_SEED_DEMO` | No | Seeds demo users when the database is empty; default `true`, set `false` publicly |
+| `CRYPTAVAULT_TOKEN_MINUTES` | No | Access-token lifetime, default `720` |
+| `CRYPTAVAULT_RATE_LIMIT_RPM`, `CRYPTAVAULT_RATE_LIMIT_AUTH_RPM` | No | Default `240` and `60` requests/minute |
+| `SUPABASE_*` | No | Legacy integration placeholders; not needed by the current app |
 
-For the public Cloudflare deployment, `PUBLIC_SHARE_DOMAIN` is set to `https://cryptavault.dhruvmulani.com`. Without it, share links and QR codes default to `http://localhost:3000` and are unusable off this machine.
+CORS defaults include localhost ports 3000/3001/5173 and `https://dhruv-mulani.github.io`. Same-origin deployment needs no extra CORS entry.
 
-Never commit `.env` files or credentials. The repository's `.env` is a development placeholder; review it before any public deployment.
+---
 
-The current share, user, manifest, and audit stores may be in-memory depending on the route. Production requires durable database-backed stores and a shared rate limiter. The API is not a substitute for the client-side encryption boundary.
+## Static GitHub Pages build
 
-## Container and storage deployment
-
-The core pipeline writes encrypted containers. Storage connectors accept ciphertext only.
+`.github/workflows/pages.yml` builds and publishes `packages/web/dist` on pushes to `main`. It is useful for static previews of the SPA, but it cannot host FastAPI, Postgres, or S3.
 
 ```bash
-cryptavault storage upload document.vault supabase://vaults
-cryptavault storage upload document.vault r2://my-bucket
-cryptavault storage upload document.vault local://./vault-data
+npx -y pnpm@9.15.0 install
+VITE_BASE=/CryptaVault/ npx -y pnpm@9.15.0 --filter @cryptavault/web build
 ```
 
-Configure connector credentials through environment variables or the platform secret store. Grant the minimum permissions required to read and write the vault prefix.
+Use `VITE_BASE=/` for a root domain. Hash routing means no server-side rewrite is required.
 
-## CI
+---
 
-`.github/workflows/ci.yml` runs:
+## Storage deployment
 
-- Python 3.11 and 3.12: ruff, black check, mypy, pytest.
-- Node 20: pnpm install, typecheck, build.
+The API seeds `local` and `s3` targets and selects `s3` by default. If S3 is unhealthy, file operations fall back to the enabled `local` target. Use [docs/api.md](api.md) for target-management endpoints and [docs/container_format.md](container_format.md) for the encrypted container format.
 
-`.github/workflows/pages.yml` runs on `main` only and deploys the web portal.
+Cloud connectors (`GDRIVE_*`, `DROPBOX_*`, `ONEDRIVE_*`) are configuration-ready but not operational without OAuth applications and credentials.
 
-The Python CI installs liboqs through the environment used by the job. If PQ tests fail in CI with `OqsNotAvailableError`, install the native library or mark the PQ suite as environment-gated rather than weakening the assertion.
+---
 
-## Release checklist
+## CI and release checklist
 
-1. `pytest` passes locally.
-2. `ruff check .`, `black --check .`, and `mypy` pass.
-3. `pnpm --filter @cryptavault/web typecheck` and `build` pass.
-4. Catalog snapshot is regenerated if profiles or algorithms changed.
-5. No secrets or `.env` changes are staged.
+`.github/workflows/ci.yml` runs Python lint/type/tests and Node typecheck/build. Before a release:
+
+1. `.venv/bin/pytest -q --hypothesis-seed=0`
+2. `.venv/bin/ruff check .` and `.venv/bin/black --check .`
+3. Web typecheck and build pass.
+4. `flutter analyze`, `flutter test`, and `flutter build apk --release` pass.
+5. No `.env`, token, local database, or ciphertext artifact is staged.
 6. Documentation matches behavior.
-7. Push to `main` and confirm the Pages deployment.
-8. Open the live portal and run the Status self-test.
-9. Create a small share, open it in a private window, and decrypt it.
-10. Confirm the share viewer works without an account or API.
+7. Push to `main` and confirm the Pages workflow if static assets changed.
+8. Open the public app and run **Status → self-test**.
+9. Upload/download a small file and compare SHA-256 hashes.
+10. Create a share, open it in a second browser or device, verify the exact filename, change/regenerate the PIN, and revoke it.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Share links contain `localhost` | `PUBLIC_SHARE_DOMAIN` missing in the API environment | Set it in root `.env`, restart `cryptavault-api` |
+| API calls fail from the public app | Tunnel down or API service stopped | Check `systemctl status` and `/health` |
+| Blank page after deploy | Wrong `VITE_BASE` or stale cache | Rebuild with the correct base and hard-refresh |
+| Mobile app cannot reach API | Phone used `localhost` | Use the LAN IP or public HTTPS URL in **Settings → Connection** |
+| Public HTTPS works but local DNS does not | Local DNS override for the public domain | Use `127.0.0.1:3000` locally or `curl --resolve` for targeted tests |
+| PQ tests fail with `OqsNotAvailableError` | Native `liboqs` unavailable | Install it or skip only PQ-specific tests; do not weaken assertions |

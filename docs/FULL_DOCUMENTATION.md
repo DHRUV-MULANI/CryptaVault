@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-CryptaVault is a zero-knowledge, crypto-agile encrypted storage framework. Files are encrypted in the client (browser/CLI) before upload. The server stores ciphertext, encrypted metadata, wrapped keys, and access-control metadata — never plaintext or master keys.
+CryptaVault is a zero-knowledge, crypto-agile encrypted storage framework. Files are encrypted in the client (browser/CLI/Flutter) before upload. The server stores ciphertext, encrypted metadata, wrapped keys, and access-control metadata — never plaintext or master keys. See [install.md](install.md) for the canonical installation guide.
 
 ## 2. Core Security Model
 
@@ -40,14 +40,18 @@ CryptaVault is a zero-knowledge, crypto-agile encrypted storage framework. Files
 ### Prerequisites
 - Python 3.11 + `uv`
 - Node 20+ + `pnpm` (or `npx pnpm`)
-- Optional: Docker (for local Supabase), cloudflared (for tunnel)
+- Optional: S3-compatible service such as SeaweedFS/MinIO, cloudflared (for the public tunnel)
+- Optional: Flutter 3.47+/Dart 3.13+ and Android SDK (for the mobile app)
 
 ### Setup
 ```bash
-cd /home/boss/Documents/Collage/CryptaVault
+git clone https://github.com/DHRUV-MULANI/CryptaVault.git
+cd CryptaVault
 uv venv .venv --python 3.11
-uv pip install -e packages/core -e packages/api -e packages/cli
+uv pip install --python .venv/bin/python -e packages/core -e packages/api -e packages/cli
 npx -y pnpm@9.15.0 install
+cp .env.example .env
+chmod 600 .env
 ```
 
 ### Run API
@@ -113,8 +117,8 @@ systemctl status cryptavault-api cryptavault-web cloudflare-cryptavault --no-pag
 ## 7. Storage & Deletion
 
 ### Where files are stored
-- **Ciphertext blobs**: configured storage target. Default local target: `data/storage/`.
-- **Metadata/DB**: SQLite `data/cryptavault.db` by default (or configured DB). Contains users, workspaces, file records, encrypted metadata, wrapped keys, share policies.
+- **Ciphertext blobs**: configured storage target. `s3` is the default and `local` (`./data/vault` by default) is an enabled fallback.
+- **Metadata/DB**: configured Neon/Postgres `DATABASE_URL`. An empty URL selects SQLite `data/cryptavault.db` for local development only. The DB contains users, workspaces, file records, encrypted metadata, wrapped keys, and share policies.
 - **Plaintext**: never stored server-side.
 
 ### When removed
@@ -212,7 +216,7 @@ packages/mobile/lib/
 
 ```
 flutter analyze          # no issues
-flutter test             # 9 tests passed (4 crypto + 5 live-API interop)
+flutter test             # 11 tests passed, including live-API interop
 flutter build apk --release
 flutter build web --release
 flutter build linux --release

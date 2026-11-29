@@ -1,6 +1,6 @@
 # OAuth & Cloud Provider Registration Guide
 
-This document specifies the setup, required scopes, redirect URIs, and credential storage policies for all third-party identity and cloud storage providers supported by CryptaVault.
+This document specifies the setup, required scopes, redirect URIs, and credential storage policies for optional and legacy third-party identity/cloud storage integrations. The current dynamic app uses local client-derived accounts and Neon/Postgres, so Supabase Auth setup is not required to install or run CryptaVault; see [install.md](install.md).
 
 ---
 

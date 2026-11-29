@@ -73,7 +73,7 @@ npx -y pnpm --filter @cryptavault/web dev
 
 Open `http://localhost:3000`.
 
-The API URL defaults to `http://localhost:8000`. Override with `VITE_API_URL` if needed.
+`VITE_API_URL` is normally unset: the client calls same-origin `/api` and Vite proxies it to `http://127.0.0.1:8000`. Use `VITE_PROXY_API_URL` only if the API runs elsewhere.
 
 ### Demo accounts
 
@@ -153,7 +153,7 @@ diff -s original.pdf downloaded.pdf
 4. Copy the generated link. It has this shape:
 
 ```text
-http://localhost:3000/#/s/<token>?m=<encrypted-manifest>&k=<raw-share-key>
+http://localhost:3000/#/s/<token>?k=<share-key>&n=<name>&t=<mime>&s=<size>&h=<sha256>
 ```
 
 5. Open the link in a private window.
@@ -165,12 +165,12 @@ The public viewer:
 - unwraps the raw file key from the manifest
 - decrypts the `CVW1` container and verifies SHA-256
 
-If a passphrase was used, the link omits `k` and the viewer asks for the passphrase.
+If a password or PIN is required, the viewer prompts for it. A password-protected share omits `k` from the link so the share key is derived from the password; an 8-digit PIN is only an access-control gate and is stored server-side as a hash.
 
 6. Download once and show the use counter/remaining uses.
 7. Revoke the share in **Shares** and reload the public link. The API now returns HTTP 410.
 
-The generated link exists only in the creating browser's local storage key `cryptavault.share.link.{token}`; the server never receives decryptable URL material.
+Generated capabilities are stored locally (`cryptavault_share_links_v1` in the web client, `cv_share_links_v1` in mobile); the server never receives decryptable URL material.
 
 ### Step 5 — Workspaces and roles
 
@@ -201,6 +201,19 @@ The generated link exists only in the creating browser's local storage key `cryp
 - **Catalog** lists the 88-algorithm catalog and six profiles.
 - **Academy** explains the zero-knowledge boundary and adaptive design.
 - **Settings** updates display name, default profile, auto-lock, share TTL, compression, and theme. Passphrase rotation is intentionally disabled because dynamic account migration is not implemented yet.
+
+### Step 8 — Mobile verification
+
+```bash
+cd packages/mobile
+flutter analyze
+flutter test
+flutter build apk --release
+adb -s <device-serial> install -r build/app/outputs/flutter-apk/app-release.apk
+adb -s <device-serial> devices
+```
+
+On the phone, set the server URL to the public domain or a reachable LAN address under **Settings → Connection**. Verify upload/download hash round-trips, search/folder/trash flows, **Shared with me**, QR/native share sheet, PIN change/regenerate/revocation, deep link import, and exact decrypted filenames. See [install.md](install.md) for the Flutter environment setup.
 
 ---
 
@@ -356,11 +369,16 @@ Expect HTTP 401.
 .venv/bin/mypy packages/core/cryptavault packages/api/cryptavault_api packages/cli/cryptavault_cli
 
 # Web
-npx -y pnpm --filter @cryptavault/web run typecheck
-npx -y pnpm --filter @cryptavault/web run build
+npx -y pnpm@9.15.0 --filter @cryptavault/web run typecheck
+npx -y pnpm@9.15.0 --filter @cryptavault/web run build
+
+cd packages/mobile
+flutter analyze
+flutter test
+flutter build apk --release
 ```
 
-Expected: 165 Python tests pass, ruff/mypy clean, web typecheck/build pass.
+Expected: 165 Python tests pass, ruff/mypy clean, web typecheck/build pass, and 11 Flutter tests pass including live-API interop.
 
 ---
 
@@ -384,7 +402,7 @@ Do not commit `.env`, session files, share links, or `/tmp/neon-create.json`.
 | `Database initialization failed` | Check `DATABASE_URL`; Neon must be reachable from this machine. |
 | `/ready` reports storage down | Confirm SeaweedFS is on port 9000 and the `cryptavault` bucket exists. |
 | Login says incorrect passphrase | Use the seeded password exactly; demo accounts use `.dev`, not `.local`. |
-| Share link opens but cannot decrypt | The link must include `?m=`; legacy `#/share?d=` links are not supported by the dynamic viewer. |
+| Share link opens but cannot decrypt | Use the complete generated URL. Capability shares include `?k=...&n=...`; password shares omit `k` and require the password. Legacy `#/share?d=` links are not server-share capabilities. |
 | `410 Gone` on a share | The share expired, reached its use limit, was revoked, or its file was deleted. |
 | `413` on upload | The account quota was exceeded. Raise it in Admin or use another account. |
 | `409 Next version must be N` | Another upload already created that version; refresh and retry. |
