@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowLeft, Check, Download, FileUp, LockKeyhole, ShieldC
 import { api } from '../lib/api';
 import { b64UrlToBytes, decryptContainer, decryptShare, parseShareBundle, readServerShareFromLocation, readShareFromLocation, safeDownloadName, sha256Hex, type ParsedShare, type ServerShareLocation } from '../lib/crypto';
 import { downloadBlob, formatBytes } from '../lib/format';
+import { rememberShareLink, storedShareLocation } from '../lib/shareLinks';
 import { Card, ProgressBar, Spinner } from '../components/ui';
 
 const BUNDLE_KEY = 'cryptavault_open_bundle';
@@ -24,8 +25,14 @@ export default function ShareViewer(): JSX.Element {
   useEffect(() => {
     const fromLocation = readShareFromLocation();
     if (fromLocation) { setParsed(fromLocation); return; }
-    const srv = readServerShareFromLocation();
+    const fromUrl = readServerShareFromLocation();
+    const srv = fromUrl?.keyB64Url
+      ? fromUrl
+      : fromUrl
+      ? storedShareLocation(fromUrl.token) ?? fromUrl
+      : null;
     if (srv) {
+      rememberShareLink(window.location.href);
       setServerShare(srv);
       void api.shares.info(srv.token).then(setServerInfo).catch((e) => setError(e instanceof Error ? e.message : 'Failed to load share'));
       return;
@@ -128,6 +135,7 @@ export default function ShareViewer(): JSX.Element {
                     ? `${formatBytes(serverShare.meta.size ?? 0)} · ${serverShare.meta.type ?? 'application/octet-stream'}`
                     : 'File name not included in this older link; download will use a generic name.'}
                 </div>
+                {serverShare.meta.hash && <div className="mt-1 text-[11px] text-slate-500">SHA-256: <span className="mono">{serverShare.meta.hash.slice(0, 16)}…</span></div>}
                 <div className="mt-1 text-xs text-slate-400">Token: <span className="mono">{serverShare.token.slice(0, 16)}…</span></div>
                 {serverInfo && <div className="mt-2 grid gap-2 sm:grid-cols-2 text-[11px] text-slate-400">
                   <div>Password: {serverInfo.password_protected ? 'required' : 'none'}</div>

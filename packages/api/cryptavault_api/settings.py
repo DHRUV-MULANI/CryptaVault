@@ -7,7 +7,14 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()
+# Load the repository-root .env explicitly. Relying on dotenv's caller-based
+# discovery can miss the file when the API is started by a service manager,
+# which would silently fall back to localhost share links. The package-local
+# .env is loaded too for optional per-package overrides; neither file overrides
+# values already supplied by the service manager.
+_repo_root = Path(__file__).resolve().parents[3]
+load_dotenv(_repo_root / ".env")
+load_dotenv(_repo_root / "packages" / "api" / ".env")
 
 
 class Settings:

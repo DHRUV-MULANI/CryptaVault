@@ -327,6 +327,10 @@ def regenerate_share_link(
     if share.revoked:
         raise HTTPException(status_code=409, detail="Cannot regenerate a revoked share.")
     new_token = secrets.token_urlsafe(24)
+    # Regeneration invalidates the old capability URL. Rotate the PIN too: the
+    # previous PIN is only stored as a hash and must not remain valid alongside
+    # a brand-new link. Clients surface the returned PIN once, just like create.
+    pin = _generate_pin() if share.pin_hash else None
     # Primary key change: create new row, delete old
     new_share = Share(
         token=new_token,
@@ -338,7 +342,7 @@ def regenerate_share_link(
         max_uses=share.max_uses,
         uses=share.uses,
         password_hash=share.password_hash,
-        pin_hash=share.pin_hash,
+        pin_hash=hash_verifier(pin) if pin else None,
         revoked=share.revoked,
         created_at=share.created_at,
     )
@@ -346,7 +350,7 @@ def regenerate_share_link(
     db.delete(share)
     db.commit()
     db.refresh(new_share)
-    return share_public(new_share, _share_url(new_token))
+    return share_public(new_share, _share_url(new_token), pin=pin)
 
 
 @router.delete("/{token}")

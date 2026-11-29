@@ -5,10 +5,29 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../models/types.dart';
-import '../services/crypto_service.dart';
+import '../services/crypto_service.dart' hide Container;
+import '../services/preferences_service.dart';
 import '../services/share_link.dart';
 import '../state/vault_provider.dart';
 import 'share_viewer_screen.dart';
+
+class _ShareOptions {
+  final ApiFile? file;
+  final String pin;
+  final String recipientEmail;
+  final String password;
+  final int hours;
+  final int maxUses;
+
+  const _ShareOptions({
+    this.file,
+    required this.pin,
+    required this.recipientEmail,
+    required this.password,
+    required this.hours,
+    required this.maxUses,
+  });
+}
 
 class SharesScreen extends StatefulWidget {
   const SharesScreen({super.key});
@@ -29,6 +48,7 @@ class _SharesScreenState extends State<SharesScreen>
   String? _loadedWorkspace;
   bool _loaded = false;
   final Map<String, Map<String, dynamic>> _shareInfo = {};
+  final Map<String, ServerShareLink> _shareLinks = {};
   ApiShare? _created;
   String? _createdLink;
   bool _batchCreated = false;
@@ -77,11 +97,16 @@ class _SharesScreenState extends State<SharesScreen>
         }
       }
       final infos = <String, Map<String, dynamic>>{};
+      final links = <String, ServerShareLink>{};
       for (final share in [...mine, ...received]) {
         try {
           infos[share.token] = await v.api.shareInfo(share.token);
         } catch (_) {
           // Revoked/expired shares cannot return policy info; show list fields instead.
+        }
+        final saved = await PreferencesService.shareLinkForToken(share.token);
+        if (saved != null && saved.isNotEmpty) {
+          links[share.token] = parseServerShareLink(saved);
         }
       }
       if (!mounted) return;
@@ -93,6 +118,9 @@ class _SharesScreenState extends State<SharesScreen>
         _shareInfo
           ..clear()
           ..addAll(infos);
+        _shareLinks
+          ..clear()
+          ..addAll(links);
         _mine = mine;
         _received = received;
         _loadedWorkspace = ws;
@@ -106,27 +134,44 @@ class _SharesScreenState extends State<SharesScreen>
   }
 
   Future<String> _linkForAsync(VaultProvider v, ApiShare share) async {
+    // A previously opened/copied capability link is authoritative on this
+    // device. Recipients do not own the file key, so without this local record
+    // the inbox could only offer a server URL with no key and no file name.
+    final saved = await PreferencesService.shareLinkForToken(share.token);
+    if (saved != null && saved.isNotEmpty) {
+      final parsed = parseServerShareLink(saved);
+      if (parsed.keyB64Url != null && parsed.keyB64Url!.isNotEmpty) {
+        return normalizeShareUrl(saved);
+      }
+    }
+
     String base = share.shareUrl;
     if (base.isEmpty) {
       base = '${v.api.baseUrl}/#/s/${share.token}';
     }
+    late final String link;
     final file = _files.where((f) => f.id == share.fileId).firstOrNull;
-    if (file == null || v.masterKey == null) return base;
-    try {
-      final rawKey = await unwrapRawKey(
-        v.masterKey!,
-        Sealed(ivB64: file.wrappedIv, ctB64: file.wrappedKey),
-        'filekey:${file.id}',
-      );
-      final meta = _metas[share.fileId];
-      if (meta != null) {
-        return buildServerShareLink(base, bytesToB64Url(rawKey), meta);
+    if (file == null || v.masterKey == null) {
+      link = normalizeShareUrl(base);
+    } else {
+      try {
+        final rawKey = await unwrapRawKey(
+          v.masterKey!,
+          Sealed(ivB64: file.wrappedIv, ctB64: file.wrappedKey),
+          'filekey:${file.id}',
+        );
+        final meta = _metas[share.fileId];
+        link = meta != null
+            ? buildServerShareLink(base, bytesToB64Url(rawKey), meta)
+            : buildShareLink(base, keyB64Url: bytesToB64Url(rawKey));
+      } catch (_) {
+        link = normalizeShareUrl(base);
       }
-      final sep = base.contains('?') ? '&' : '?';
-      return '$base${sep}k=${bytesToB64Url(rawKey)}';
-    } catch (_) {
-      return base;
     }
+    if (parseServerShareLink(link).keyB64Url != null) {
+      await PreferencesService.rememberShareLink(share.token, link);
+    }
+    return link;
   }
 
   Future<void> _copy(VaultProvider v, ApiShare share) async {
@@ -136,6 +181,145 @@ class _SharesScreenState extends State<SharesScreen>
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Link copied (decryption key included)')),
       );
+    }
+  }
+
+  Future<void> _copyPin(String pin) async {
+    await Clipboard.setData(ClipboardData(text: pin));
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('PIN copied')));
+    }
+  }
+
+  /// Shared options dialog for both single-file and "Share all" creation.
+  Future<_ShareOptions?> _promptShareOptions({required bool selectFile}) async {
+    ApiFile? selected = _files.firstOrNull;
+    final pinController = TextEditingController();
+    final recipientController = TextEditingController();
+    final passwordController = TextEditingController();
+    final hoursController = TextEditingController(text: '168');
+    final usesController = TextEditingController(text: '5');
+    final targetCount = _files.where((f) => f.deletedAt == null).length;
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialog) => AlertDialog(
+            title: Text(
+              selectFile ? 'Create secure share' : 'Share all files?',
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (selectFile) ...[
+                    DropdownButtonFormField<ApiFile>(
+                      initialValue: selected,
+                      decoration: const InputDecoration(labelText: 'File'),
+                      items: [
+                        for (final f in _files)
+                          DropdownMenuItem(
+                            value: f,
+                            child: Text(
+                              '${_metas[f.id]?.name ?? f.id.substring(0, 8)} · v${f.currentVersion}',
+                            ),
+                          ),
+                      ],
+                      onChanged: (val) => setDialog(() => selected = val),
+                    ),
+                    const SizedBox(height: 10),
+                  ] else
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        'Create a separate server-enforced share for '
+                        '$targetCount file(s) in this workspace, using these '
+                        'same options.',
+                      ),
+                    ),
+                  TextField(
+                    controller: recipientController,
+                    decoration: const InputDecoration(
+                      labelText: 'Recipient email (optional)',
+                      hintText: 'Logged-in recipient skips the PIN',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: pinController,
+                    decoration: const InputDecoration(
+                      labelText: '8-digit PIN (optional)',
+                      hintText: 'Auto-assigned if blank',
+                    ),
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    maxLength: 8,
+                  ),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: passwordController,
+                    decoration: const InputDecoration(
+                      labelText: 'Password (optional)',
+                    ),
+                    obscureText: true,
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: hoursController,
+                          decoration: const InputDecoration(
+                            labelText: 'Expires in (hours)',
+                          ),
+                          keyboardType: TextInputType.number,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: TextField(
+                          controller: usesController,
+                          decoration: const InputDecoration(
+                            labelText: 'Max downloads',
+                          ),
+                          keyboardType: TextInputType.number,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Create'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (ok != true) return null;
+      return _ShareOptions(
+        file: selectFile ? selected : null,
+        pin: pinController.text.trim(),
+        recipientEmail: recipientController.text.trim(),
+        password: passwordController.text,
+        hours: int.tryParse(hoursController.text) ?? 168,
+        maxUses: int.tryParse(usesController.text) ?? 5,
+      );
+    } finally {
+      pinController.dispose();
+      recipientController.dispose();
+      passwordController.dispose();
+      hoursController.dispose();
+      usesController.dispose();
     }
   }
 
@@ -172,137 +356,33 @@ class _SharesScreenState extends State<SharesScreen>
 
   Future<void> _create(VaultProvider v) async {
     if (_files.isEmpty || v.masterKey == null) return;
-    ApiFile? selected = _files.first;
-    final pinController = TextEditingController();
-    final recipientController = TextEditingController();
-    final passwordController = TextEditingController();
-    final hoursController = TextEditingController(text: '168');
-    final usesController = TextEditingController(text: '5');
-    String profile = 'BALANCED';
+    final options = await _promptShareOptions(selectFile: true);
+    if (options == null || options.file == null) return;
 
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialog) => AlertDialog(
-          title: const Text('Create secure share'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                DropdownButtonFormField<ApiFile>(
-                  initialValue: selected,
-                  decoration: const InputDecoration(labelText: 'File'),
-                  items: [
-                    for (final f in _files)
-                      DropdownMenuItem(
-                        value: f,
-                        child: Text(
-                          '${_metas[f.id]?.name ?? f.id.substring(0, 8)} · v${f.currentVersion}',
-                        ),
-                      ),
-                  ],
-                  onChanged: (val) {
-                    setDialog(() {
-                      selected = val;
-                      profile = val?.profile ?? profile;
-                    });
-                  },
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: recipientController,
-                  decoration: const InputDecoration(
-                    labelText: 'Recipient email (optional)',
-                    hintText: 'Logged-in recipient skips the PIN',
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: pinController,
-                  decoration: const InputDecoration(
-                    labelText: '8-digit PIN (optional)',
-                    hintText: 'Auto-assigned if blank',
-                  ),
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  maxLength: 8,
-                ),
-                const SizedBox(height: 6),
-                TextField(
-                  controller: passwordController,
-                  decoration: const InputDecoration(
-                    labelText: 'Password (optional)',
-                  ),
-                  obscureText: true,
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: hoursController,
-                        decoration: const InputDecoration(
-                          labelText: 'Expires in (hours)',
-                        ),
-                        keyboardType: TextInputType.number,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: TextField(
-                        controller: usesController,
-                        decoration: const InputDecoration(
-                          labelText: 'Max downloads',
-                        ),
-                        keyboardType: TextInputType.number,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Create'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (ok != true || selected == null) return;
-
-    final pin = pinController.text.trim();
+    final pin = options.pin;
     if (pin.isNotEmpty && pin.length != 8) {
       if (mounted) setState(() => _error = 'PIN must be exactly 8 digits');
       return;
     }
+    final selected = options.file!;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
       final expires = DateTime.now().toUtc().add(
-        Duration(hours: int.tryParse(hoursController.text) ?? 168),
+        Duration(hours: options.hours),
       );
-      final payload = <String, dynamic>{
-        'file_id': selected!.id,
-        'version': selected!.currentVersion,
-        'max_uses': int.tryParse(usesController.text) ?? 5,
+      final share = await v.api.createShare({
+        'file_id': selected.id,
+        'version': selected.currentVersion,
+        'max_uses': options.maxUses,
         'expires_at': expires.toIso8601String(),
         if (pin.isNotEmpty) 'pin': pin,
-        if (recipientController.text.trim().isNotEmpty)
-          'recipient_email': recipientController.text.trim(),
-        if (passwordController.text.isNotEmpty)
-          'password': passwordController.text,
-      };
-      final share = await v.api.createShare(payload);
+        if (options.recipientEmail.isNotEmpty)
+          'recipient_email': options.recipientEmail,
+        if (options.password.isNotEmpty) 'password': options.password,
+      });
       final link = await _linkForAsync(v, share);
       await _load(v, force: true);
       if (!mounted) return;
@@ -321,50 +401,36 @@ class _SharesScreenState extends State<SharesScreen>
   Future<void> _shareAll(VaultProvider v) async {
     final targets = _files.where((f) => f.deletedAt == null).toList();
     if (targets.isEmpty || v.masterKey == null) return;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Share all files?'),
-        content: Text(
-          'Create a separate server-enforced share for ${targets.length} file(s) '
-          'in this workspace.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Create'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
+    final options = await _promptShareOptions(selectFile: false);
+    if (options == null) return;
+
+    final pin = options.pin;
+    if (pin.isNotEmpty && pin.length != 8) {
+      if (mounted) setState(() => _error = 'PIN must be exactly 8 digits');
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      final expires = DateTime.now().toUtc().add(const Duration(hours: 168));
+      final expires = DateTime.now().toUtc().add(
+        Duration(hours: options.hours),
+      );
       final blocks = <String>[];
       for (final f in targets) {
         final share = await v.api.createShare({
           'file_id': f.id,
           'version': f.currentVersion,
-          'max_uses': 5,
+          'max_uses': options.maxUses,
           'expires_at': expires.toIso8601String(),
+          if (pin.isNotEmpty) 'pin': pin,
+          if (options.recipientEmail.isNotEmpty)
+            'recipient_email': options.recipientEmail,
+          if (options.password.isNotEmpty) 'password': options.password,
         });
-        final rawKey = await unwrapRawKey(
-          v.masterKey!,
-          Sealed(ivB64: f.wrappedIv, ctB64: f.wrappedKey),
-          'filekey:${f.id}',
-        );
+        final link = await _linkForAsync(v, share);
         final meta = _metas[f.id];
-        final link = meta != null
-            ? buildServerShareLink(share.shareUrl, bytesToB64Url(rawKey), meta)
-            : '${share.shareUrl}?k=${bytesToB64Url(rawKey)}';
         blocks.add(
           '${meta?.name ?? f.id}\n$link\nPIN: ${share.pin ?? '(none)'}',
         );
@@ -533,6 +599,25 @@ class _SharesScreenState extends State<SharesScreen>
     return '${value >= 10 ? value.toStringAsFixed(0) : value.toStringAsFixed(1)} ${units[exponent]}';
   }
 
+  Widget _statusBadge(String status) {
+    final color = status == 'Revoked'
+        ? Colors.redAccent
+        : status == 'Exhausted'
+        ? Colors.orangeAccent
+        : status == 'Expired'
+        ? Colors.amberAccent
+        : const Color(0xFF00D4FF);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color),
+      ),
+      child: Text(status, style: TextStyle(fontSize: 10, color: color)),
+    );
+  }
+
   Widget _summaryCard(String label, String value) {
     return Expanded(
       child: Card(
@@ -679,8 +764,32 @@ class _SharesScreenState extends State<SharesScreen>
                           }
                         },
                         icon: const Icon(Icons.copy, size: 16),
-                        label: Text(_batchCreated ? 'Copy all' : 'Copy link'),
+                        label: const Text('Copy link'),
                       ),
+                      if (_batchCreated)
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final messenger = ScaffoldMessenger.of(context);
+                            await Clipboard.setData(
+                              ClipboardData(text: _createdLink!),
+                            );
+                            if (mounted) {
+                              messenger.showSnackBar(
+                                const SnackBar(
+                                  content: Text('All links copied'),
+                                ),
+                              );
+                            }
+                          },
+                          icon: const Icon(Icons.copy_all, size: 16),
+                          label: const Text('Copy all'),
+                        ),
+                      if (_created?.pin != null)
+                        OutlinedButton.icon(
+                          onPressed: () => _copyPin(_created!.pin!),
+                          icon: const Icon(Icons.key, size: 16),
+                          label: const Text('Copy PIN'),
+                        ),
                       OutlinedButton.icon(
                         onPressed: () => SharePlus.instance.share(
                           ShareParams(text: _createdLink!),
@@ -784,6 +893,9 @@ class _SharesScreenState extends State<SharesScreen>
             final ciphertext = _asInt(info?['ciphertext_size']);
             final profile = _text(info?['profile']);
             final meta = _metas[s.fileId];
+            final linkMeta = _shareLinks[s.token];
+            final displayName =
+                meta?.name ?? linkMeta?.name ?? s.fileId.substring(0, 8);
             return Card(
               child: ListTile(
                 isThreeLine: true,
@@ -792,7 +904,7 @@ class _SharesScreenState extends State<SharesScreen>
                   color: active ? const Color(0xFF00D4FF) : Colors.grey,
                 ),
                 title: Text(
-                  meta?.name ?? s.fileId.substring(0, 8),
+                  displayName,
                   style: TextStyle(
                     decoration: active ? null : TextDecoration.lineThrough,
                   ),
@@ -801,6 +913,30 @@ class _SharesScreenState extends State<SharesScreen>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const SizedBox(height: 2),
+                    if (!owned &&
+                        linkMeta != null &&
+                        linkMeta.name != null &&
+                        linkMeta.name!.isNotEmpty)
+                      Text(
+                        'Shared file: ${linkMeta.name}'
+                        '${linkMeta.type != null ? ' · ${linkMeta.type}' : ''}'
+                        '${linkMeta.size != null ? ' · ${_formatBytes(linkMeta.size!)}' : ''}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.white70,
+                        ),
+                      ),
+                    if (!owned &&
+                        linkMeta != null &&
+                        linkMeta.hash != null &&
+                        linkMeta.hash!.isNotEmpty)
+                      Text(
+                        'SHA-256: ${linkMeta.hash!.substring(0, linkMeta.hash!.length > 16 ? 16 : linkMeta.hash!.length)}…',
+                        style: const TextStyle(
+                          fontSize: 10,
+                          color: Colors.white60,
+                        ),
+                      ),
                     Text(
                       'Token: ${s.token.substring(0, s.token.length > 12 ? 12 : s.token.length)}… · v$version · $status',
                       style: const TextStyle(fontSize: 11),
@@ -826,59 +962,78 @@ class _SharesScreenState extends State<SharesScreen>
                       ),
                   ],
                 ),
-                trailing: owned
-                    ? Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            icon: const Icon(Icons.copy),
-                            tooltip: 'Copy link',
-                            onPressed: _busy ? null : () => _copy(v, s),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.qr_code),
-                            tooltip: 'QR code',
-                            onPressed: _busy ? null : () => _showQr(v, s),
-                          ),
-                          PopupMenuButton<String>(
-                            onSelected: (action) {
-                              switch (action) {
-                                case 'pin':
-                                  _changePin(v, s);
-                                case 'regen':
-                                  _regenerate(v, s);
-                                case 'revoke':
-                                  _revoke(v, s);
-                                case 'open':
-                                  _openShare(v, s);
-                              }
-                            },
-                            itemBuilder: (_) => const [
-                              PopupMenuItem(
-                                value: 'open',
-                                child: Text('Open link'),
+                trailing: SizedBox(
+                  width: owned ? 180 : 104,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      _statusBadge(status),
+                      if (active && !_busy)
+                        if (owned)
+                          Wrap(
+                            alignment: WrapAlignment.end,
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.copy),
+                                tooltip: 'Copy link',
+                                onPressed: () => _copy(v, s),
                               ),
-                              PopupMenuItem(
-                                value: 'pin',
-                                child: Text('Change PIN'),
+                              IconButton(
+                                icon: const Icon(Icons.qr_code),
+                                tooltip: 'QR',
+                                onPressed: () => _showQr(v, s),
                               ),
-                              PopupMenuItem(
-                                value: 'regen',
-                                child: Text('Regenerate link'),
-                              ),
-                              PopupMenuItem(
-                                value: 'revoke',
-                                child: Text('Revoke'),
+                              if (s.pin != null)
+                                IconButton(
+                                  icon: const Icon(Icons.key),
+                                  tooltip: 'Copy PIN',
+                                  onPressed: () => _copyPin(s.pin!),
+                                ),
+                              PopupMenuButton<String>(
+                                tooltip: 'More actions',
+                                onSelected: (action) {
+                                  switch (action) {
+                                    case 'pin':
+                                      _changePin(v, s);
+                                    case 'regen':
+                                      _regenerate(v, s);
+                                    case 'revoke':
+                                      _revoke(v, s);
+                                    case 'open':
+                                      _openShare(v, s);
+                                  }
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: 'open',
+                                    child: Text('Open'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'pin',
+                                    child: Text('Change PIN'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'regen',
+                                    child: Text('Regenerate link'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'revoke',
+                                    child: Text('Revoke'),
+                                  ),
+                                ],
                               ),
                             ],
+                          )
+                        else
+                          IconButton(
+                            icon: const Icon(Icons.open_in_new),
+                            tooltip: 'Open',
+                            onPressed: () => _openShare(v, s),
                           ),
-                        ],
-                      )
-                    : IconButton(
-                        icon: const Icon(Icons.open_in_new),
-                        tooltip: 'Open share',
-                        onPressed: () => _openViewer(link: s.shareUrl),
-                      ),
+                    ],
+                  ),
+                ),
               ),
             );
           },

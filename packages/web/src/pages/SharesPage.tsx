@@ -4,6 +4,7 @@ import { Copy, Link2, LockKeyhole, Plus, QrCode, RefreshCw, Share2, ShieldOff, K
 import { api, type ApiShare, type ApiFile } from '../lib/api';
 import { useVault } from '../lib/vault';
 import { bytesToB64Url, openJson, serverShareLink, unwrapRawKey } from '../lib/crypto';
+import { getStoredShareLink, parseShareLink, rememberShareLink } from '../lib/shareLinks';
 import type { FileMeta } from '../lib/types';
 import { Badge, Card, EmptyState, Modal, PageHeader, Spinner, useToast } from '../components/ui';
 import { formatDate, relativeTime } from '../lib/format';
@@ -92,6 +93,7 @@ export default function SharesPage(): JSX.Element {
         const rawKey = await unwrapRawKey(key, { ivB64: file.api.wrapped_iv, ctB64: file.api.wrapped_key }, `filekey:${file.api.id}`);
         link = makeShareLink(share.token, bytesToB64Url(rawKey), file.meta);
       }
+      rememberShareLink(link);
       setCreated({ link, pin: share.pin, token: share.token });
       notify('Share created', 'success');
       setPassword(''); setRecipientEmail(''); setPin('');
@@ -110,7 +112,9 @@ export default function SharesPage(): JSX.Element {
       for (const f of files) {
         const share = await api.shares.create({ file_id: f.api.id, expires_at: expiresAt, max_uses: maxUses, password: password || null, recipient_email: recipientEmail.trim() || null, pin: pin.trim() || null });
         const rawKey = await unwrapRawKey(key, { ivB64: f.api.wrapped_iv, ctB64: f.api.wrapped_key }, `filekey:${f.api.id}`);
-        links.push(`${f.meta.name}\n${makeShareLink(share.token, bytesToB64Url(rawKey), f.meta)}\nPIN: ${share.pin ?? '(none)'}`);
+        const fullLink = makeShareLink(share.token, bytesToB64Url(rawKey), f.meta);
+        rememberShareLink(fullLink);
+        links.push(`${f.meta.name}\n${fullLink}\nPIN: ${share.pin ?? '(none)'}`);
       }
       setCreated({ link: links.join('\n\n'), token: '' });
       notify(`Created ${links.length} share(s)`, 'success');
@@ -146,6 +150,7 @@ export default function SharesPage(): JSX.Element {
         const rawKey = await unwrapRawKey(key, { ivB64: file.api.wrapped_iv, ctB64: file.api.wrapped_key }, `filekey:${file.api.id}`);
         link = makeShareLink(updated.token, bytesToB64Url(rawKey), file.meta);
       }
+      rememberShareLink(link);
       setCreated({ link, pin: updated.pin, token: updated.token });
       setCreateOpen(true);
       notify('Link regenerated', 'success');
@@ -154,11 +159,13 @@ export default function SharesPage(): JSX.Element {
   }
 
   async function copy(text: string, label = 'Copied') {
+    rememberShareLink(text);
     await navigator.clipboard.writeText(text);
     notify(label, 'success');
   }
 
   async function nativeShare(text: string) {
+    rememberShareLink(text);
     if (typeof navigator.share === 'function') {
       try {
         await navigator.share({ title: 'CryptaVault secure share', text });
@@ -191,15 +198,23 @@ export default function SharesPage(): JSX.Element {
       {loading ? <div className="card py-12 text-center text-sm text-slate-400"><Spinner /> Loading shares…</div> : tab === 'received' ? (
         received.length === 0 ? <EmptyState icon={<Mail className="h-8 w-8" />} title="No shares received" description="When someone shares a file to your email, it appears here. You can open it without PIN when logged in." /> : (
           <Card className="!p-0 overflow-hidden"><div className="overflow-x-auto"><table className="data-table w-full text-left"><thead><tr className="border-b border-white/8 bg-white/[0.02]"><th className="px-4 py-3">Share</th><th className="px-4 py-3">File</th><th className="px-4 py-3">Expires</th><th className="px-4 py-3">Access</th><th className="px-4 py-3 text-right">Open</th></tr></thead><tbody>
-            {received.map((s) => (
-              <tr key={s.token} className="border-b border-white/5 last:border-0">
-                <td className="px-4 py-3 text-xs text-slate-200">{s.token.slice(0, 12)}…<div className="text-[10px] text-slate-500">{relativeTime(s.created_at ?? '')}</div></td>
-                <td className="px-4 py-3 text-slate-300">{s.file_id.slice(0, 8)} · v{s.version}</td>
-                <td className="px-4 py-3 text-slate-400">{s.expires_at ? formatDate(s.expires_at) : 'Never'}</td>
-                <td className="px-4 py-3"><Badge className="badge-emerald">Recipient (no PIN)</Badge></td>
-                <td className="px-4 py-3 text-right"><a className="btn-secondary !px-2.5 !py-1.5 !text-xs" href={`#/s/${s.token}`}>Open</a></td>
-              </tr>
-            ))}
+            {received.map((s) => {
+              const storedLink = getStoredShareLink(s.token);
+              const storedMeta = storedLink ? parseShareLink(storedLink)?.meta : null;
+              return (
+                <tr key={s.token} className="border-b border-white/5 last:border-0">
+                  <td className="px-4 py-3 text-xs text-slate-200">{s.token.slice(0, 12)}…<div className="text-[10px] text-slate-500">{relativeTime(s.created_at ?? '')}</div></td>
+                  <td className="px-4 py-3 text-slate-300">
+                    <div>{storedMeta?.name ?? `${s.file_id.slice(0, 8)} · v${s.version}`}</div>
+                    {storedMeta?.hash && <div className="text-[10px] text-slate-500">SHA-256: {storedMeta.hash.slice(0, 16)}…</div>}
+                    {!storedMeta?.name && <div className="text-[10px] text-amber-300">Open the full link once to save its name and key here.</div>}
+                  </td>
+                  <td className="px-4 py-3 text-slate-400">{s.expires_at ? formatDate(s.expires_at) : 'Never'}</td>
+                  <td className="px-4 py-3"><Badge className="badge-emerald">Recipient (no PIN)</Badge></td>
+                  <td className="px-4 py-3 text-right"><a className="btn-secondary !px-2.5 !py-1.5 !text-xs" href={storedLink ?? `#/s/${s.token}`}>Open</a></td>
+                </tr>
+              );
+            })}
           </tbody></table></div></Card>
         )
       ) : shares.length === 0 ? (

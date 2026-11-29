@@ -27,6 +27,20 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <!-- Share links open the viewer directly. Loopback hosts are kept
+                 for local development builds; generated links use the public
+                 host and never send the key in the HTTP request. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="https" android:host="cryptavault.dhruvmulani.com" android:pathPrefix="/"/>
+                <data android:scheme="http" android:host="cryptavault.dhruvmulani.com" android:pathPrefix="/"/>
+                <data android:scheme="https" android:host="localhost" android:pathPrefix="/"/>
+                <data android:scheme="http" android:host="localhost" android:pathPrefix="/"/>
+                <data android:scheme="https" android:host="127.0.0.1" android:pathPrefix="/"/>
+                <data android:scheme="http" android:host="127.0.0.1" android:pathPrefix="/"/>
+            </intent-filter>
         </activity>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

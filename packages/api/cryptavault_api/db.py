@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from cryptavault_api.settings import settings
@@ -36,8 +36,9 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def _ensure_column(conn, table: str, column: str, ddl: str) -> None:
-    rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
-    if any(r[1] == column for r in rows):
+    """Add a column when upgrading an existing database, on any SQL backend."""
+    columns = {item["name"] for item in inspect(conn).get_columns(table)}
+    if column in columns:
         return
     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
 

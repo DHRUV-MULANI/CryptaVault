@@ -1,6 +1,8 @@
 import 'dart:convert';
+
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
+
 import '../models/types.dart';
 import '../services/api_service.dart';
 import '../services/crypto_service.dart';
@@ -19,15 +21,21 @@ class VaultProvider extends ChangeNotifier {
   String? currentWorkspaceId;
   SecretKey? masterKey;
   String? lastError;
+  DateTime? lastActivity;
 
   VaultProvider(this.storage, {String? baseUrl}) {
-    api = ApiService(storage, baseUrl: baseUrl ?? 'https://cryptavault.dhruvmulani.com');
+    api = ApiService(
+      storage,
+      baseUrl: baseUrl ?? 'https://cryptavault.dhruvmulani.com',
+    );
   }
 
   ApiWorkspace? get currentWorkspace {
     if (workspaces.isEmpty) return null;
     if (currentWorkspaceId != null) {
-      for (final w in workspaces) { if (w.id == currentWorkspaceId) return w; }
+      for (final w in workspaces) {
+        if (w.id == currentWorkspaceId) return w;
+      }
     }
     return workspaces.first;
   }
@@ -36,7 +44,11 @@ class VaultProvider extends ChangeNotifier {
     final url = await storage.getApiUrl();
     api.baseUrl = url;
     final token = await storage.getToken();
-    if (token == null || token.isEmpty) { status = VaultStatus.anonymous; notifyListeners(); return; }
+    if (token == null || token.isEmpty) {
+      status = VaultStatus.anonymous;
+      notifyListeners();
+      return;
+    }
     try {
       final me = await api.me();
       _applyMe(me);
@@ -51,7 +63,9 @@ class VaultProvider extends ChangeNotifier {
   void _applyMe(Map<String, dynamic> me) {
     user = ApiUser.fromJson(Map<String, dynamic>.from(me['user'] as Map));
     vault = ApiVault.fromJson(Map<String, dynamic>.from(me['vault'] as Map));
-    final ws = (me['workspaces'] as List).map((e) => ApiWorkspace.fromJson(Map<String, dynamic>.from(e as Map))).toList();
+    final ws = (me['workspaces'] as List)
+        .map((e) => ApiWorkspace.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
     workspaces = ws;
   }
 
@@ -66,17 +80,28 @@ class VaultProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> register(String email, String passphrase, String displayName, {String defaultProfile = 'BALANCED'}) async {
+  Future<void> register(
+    String email,
+    String passphrase,
+    String displayName, {
+    String defaultProfile = 'BALANCED',
+  }) async {
     lastError = null;
     final authSalt = randomBytes(16);
     final vaultSalt = randomBytes(16);
     final authKey = await deriveMasterKey(passphrase, authSalt);
     final authKeyBytes = Uint8List.fromList(await authKey.extractBytes());
     final master = await deriveMasterKey(passphrase, vaultSalt);
-    final check = await seal(master, Uint8List.fromList(utf8.encode(verifierPlaintext)), aad: 'vault:verifier');
+    final check = await seal(
+      master,
+      Uint8List.fromList(utf8.encode(verifierPlaintext)),
+      aad: 'vault:verifier',
+    );
     final res = await api.register({
       'email': email.trim().toLowerCase(),
-      'display_name': displayName.trim().isEmpty ? email.split('@').first : displayName.trim(),
+      'display_name': displayName.trim().isEmpty
+          ? email.split('@').first
+          : displayName.trim(),
       'auth_salt_b64': bytesToB64(authSalt),
       'auth_verifier': bytesToB64(authKeyBytes),
       'vault_salt_b64': bytesToB64(vaultSalt),
@@ -84,10 +109,19 @@ class VaultProvider extends ChangeNotifier {
       'kdf_iterations': kdfIterations,
     });
     await storage.setToken(res['access_token'] as String);
-    _applyMe(res);
+    if (defaultProfile.trim().isNotEmpty) {
+      await api.updateMe({
+        'default_profile': defaultProfile.trim().toUpperCase(),
+      });
+      _applyMe(await api.me());
+    } else {
+      _applyMe(res);
+    }
     masterKey = master;
     final wsId = await storage.getWorkspaceId();
-    currentWorkspaceId = wsId ?? (workspaces.isNotEmpty ? workspaces.first.id : null);
+    currentWorkspaceId =
+        wsId ?? (workspaces.isNotEmpty ? workspaces.first.id : null);
+    lastActivity = DateTime.now();
     status = VaultStatus.unlocked;
     notifyListeners();
   }
@@ -99,19 +133,34 @@ class VaultProvider extends ChangeNotifier {
     final pre = await _prelogin(emailNorm);
     final authSalt = b64ToBytes(pre['auth_salt_b64'] as String);
     final iters = (pre['kdf_iterations'] ?? kdfIterations) as int;
-    final authKey = await deriveMasterKey(passphrase, authSalt, iterations: iters);
+    final authKey = await deriveMasterKey(
+      passphrase,
+      authSalt,
+      iterations: iters,
+    );
     final authKeyBytes = Uint8List.fromList(await authKey.extractBytes());
-    final res = await api.login({'email': emailNorm, 'auth_verifier': bytesToB64(authKeyBytes)});
+    final res = await api.login({
+      'email': emailNorm,
+      'auth_verifier': bytesToB64(authKeyBytes),
+    });
     await storage.setToken(res['access_token'] as String);
     _applyMe(res);
     // derive master
     final v = vault!;
-    masterKey = await deriveMasterKey(passphrase, b64ToBytes(v.saltB64), iterations: v.kdfIterations);
+    masterKey = await deriveMasterKey(
+      passphrase,
+      b64ToBytes(v.saltB64),
+      iterations: v.kdfIterations,
+    );
     // verify
     final plain = await open(masterKey!, v.check, aad: 'vault:verifier');
-    if (utf8.decode(plain) != verifierPlaintext) throw Exception('Vault check failed');
+    if (utf8.decode(plain) != verifierPlaintext) {
+      throw Exception('Vault check failed');
+    }
     final wsId = await storage.getWorkspaceId();
-    currentWorkspaceId = wsId ?? (workspaces.isNotEmpty ? workspaces.first.id : null);
+    currentWorkspaceId =
+        wsId ?? (workspaces.isNotEmpty ? workspaces.first.id : null);
+    lastActivity = DateTime.now();
     status = VaultStatus.unlocked;
     notifyListeners();
   }
@@ -121,24 +170,45 @@ class VaultProvider extends ChangeNotifier {
   Future<void> unlock(String passphrase) async {
     if (vault == null) await refresh();
     final v = vault!;
-    final mk = await deriveMasterKey(passphrase, b64ToBytes(v.saltB64), iterations: v.kdfIterations);
+    final mk = await deriveMasterKey(
+      passphrase,
+      b64ToBytes(v.saltB64),
+      iterations: v.kdfIterations,
+    );
     final plain = await open(mk, v.check, aad: 'vault:verifier');
-    if (utf8.decode(plain) != verifierPlaintext) throw Exception('Wrong passphrase');
+    if (utf8.decode(plain) != verifierPlaintext) {
+      throw Exception('Wrong passphrase');
+    }
     masterKey = mk;
+    lastActivity = DateTime.now();
     status = VaultStatus.unlocked;
     notifyListeners();
   }
 
-  void lock() { masterKey = null; status = VaultStatus.locked; notifyListeners(); }
+  void touch() => lastActivity = DateTime.now();
+
+  void lock() {
+    masterKey = null;
+    status = VaultStatus.locked;
+    notifyListeners();
+  }
 
   Future<void> logout() async {
     await storage.setToken(null);
-    masterKey = null; user = null; vault = null; workspaces = []; currentWorkspaceId = null;
+    masterKey = null;
+    user = null;
+    vault = null;
+    workspaces = [];
+    currentWorkspaceId = null;
     status = VaultStatus.anonymous;
     notifyListeners();
   }
 
-  void selectWorkspace(String id) { currentWorkspaceId = id; storage.setWorkspaceId(id); notifyListeners(); }
+  void selectWorkspace(String id) {
+    currentWorkspaceId = id;
+    storage.setWorkspaceId(id);
+    notifyListeners();
+  }
 
   Future<void> setApiUrl(String url) async {
     final u = url.trim().replaceAll(RegExp(r'/+$'), '');
